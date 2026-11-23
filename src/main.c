@@ -449,14 +449,32 @@ void s_meter_print(uint8_t s_value, bool ovr)
 
 void s_meter_bar_draw(uint8_t s_value)
 {
-    static uint8_t previous;
-    /* The screen background already represents zero on first draw. */
-    if(s_value > 15 || s_value == previous) return;
-    uint8_t lower = s_value < previous ? s_value : previous;
-    uint8_t upper = s_value > previous ? s_value : previous;
-    lcd_fill_rect(31 + 16 * lower, 143, 16 * (upper - lower), 3,
-                  s_value > previous ? 0x055f : 0x0025);
-    previous = s_value;
+    
+  //  static uint8_t previous;
+  //  /* The screen background already represents zero on first draw. */
+  //  if(s_value > 15 || s_value == previous) return;
+  //  uint8_t lower = s_value < previous ? s_value : previous;
+  //  uint8_t upper = s_value > previous ? s_value : previous;
+  //  lcd_fill_rect(31 + 16 * lower, 143, 16 * (upper - lower), 3,
+  //                s_value > previous ? 0x055f : 0x0025);
+  //  previous = s_value;
+
+    static uint16_t previous_pixels = 0;
+    uint16_t pixels = (s_value > 240) ? 240 : s_value;
+
+    if (pixels > previous_pixels)
+    {
+        lcd_fill_rect(31 + previous_pixels, 143,
+                      pixels - previous_pixels, 3, 0x055f);
+    }
+    else if (pixels < previous_pixels)
+    {
+        lcd_fill_rect(31 + pixels, 143,
+                      previous_pixels - pixels, 3, 0x0025);
+    }
+
+    previous_pixels = pixels;
+    
 }
 
 void lcd_print_time(void)
@@ -957,7 +975,7 @@ void main(void){
         bool sam_lock = ((spi_rx.status_byte >> 1) & 0b00000001);
         bool corr_err_dir = ((spi_rx.status_byte >> 2) & 0b00000001);
 
-        s_meter_print(spi_rx.s_meter_byte, ovr);
+        s_meter_print(spi_rx.s_meter_byte >> 4, ovr);
         s_meter_bar_draw(spi_rx.s_meter_byte);
 
         static bool status_drawn;
