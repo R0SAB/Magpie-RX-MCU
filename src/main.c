@@ -46,7 +46,7 @@ int16_t encoder_delta;
 /* Cache rendered text, including its colour. Each slot has fixed coordinates,
  * scale and alignment. Do not use these slots for overlapping screen regions. */
 enum text_slots { TEXT_MAIN, TEXT_SMETER, TEXT_TIME, TEXT_DATE,
-                  TEXT_VOLTAGE, TEXT_SHUTDOWN, TEXT_SLOT_COUNT };
+                  TEXT_VOLTAGE, TEXT_SHUTDOWN, TEXT_RECORD, TEXT_SLOT_COUNT };
 
 static void print_changed(enum text_slots slot, uint16_t x, uint16_t y,
                           uint8_t scale, int alignment, const char *text,
@@ -141,6 +141,136 @@ struct tm time_struct =
     .tm_sec  = 0,
     .tm_isdst = 0
 };
+
+/* Recorder protocol: 34 ASCII bytes, no terminating NUL on the wire. */
+enum { FILE_NAME_BYTES = 34, REC_HOLD_MS = 500, REC_ACK_MS = 1000 };
+static char record_file_name[FILE_NAME_BYTES + 1];
+static bool rec_start, rec_stop, rec_active;
+static bool rec_block_mod_bw;
+static bool rec_failed, rec_start_acknowledged;
+static uint32_t rec_request_started;
+static uint32_t rec_elapsed_seconds, rec_second_started;
+
+static void record_file_name_update(bool force)
+{
+    static bool valid;
+    static uint32_t previous_rtc;
+    uint32_t current_rtc = rtc_get_counter_val();
+
+    /* Keep the requested name stable until the start command is released. */
+    if(rec_start) return;
+    if(!force && valid && current_rtc == previous_rtc) return;
+
+    time_t current_time = (time_t)current_rtc;
+    struct tm file_time;
+    localtime_r(&current_time, &file_time);
+    const char *mod_name = modulation == MOD_USB ? "USB" :
+                           modulation == MOD_AM ? "SAM" : "LSB";
+
+    /* Widths are bounded explicitly: always exactly 34 printable ASCII bytes. */
+    snprintf(record_file_name, sizeof(record_file_name),
+             "%05lu, %s, %02u_%02u_%02u, %02u-%02u-%02u.wav",
+             (unsigned long)((freq / 1000) % 100000), mod_name,
+             (unsigned)file_time.tm_mday % 100,
+             (unsigned)(file_time.tm_mon + 1) % 100,
+             (unsigned)(file_time.tm_year + 1900) % 100,
+             (unsigned)file_time.tm_hour % 100,
+             (unsigned)file_time.tm_min % 100,
+             (unsigned)file_time.tm_sec % 100);
+    previous_rtc = current_rtc;
+    valid = true;
+}
+
+static void record_buttons_poll(uint32_t now)
+{
+    static bool gesture;
+    static bool interrupted;
+    static bool issued;
+    static uint32_t hold_started;
+    uint8_t mod_state = mod_btn();
+    uint8_t bw_state = bw_btn();
+    bool mod_down = mod_state == BTN_PRS || mod_state == BTN_HLD;
+    bool bw_down = bw_state == BTN_PRS || bw_state == BTN_HLD;
+
+    rec_block_mod_bw = false;
+    if(!gesture)
+    {
+        if(!mod_down || !bw_down) return;
+        gesture = true;
+        interrupted = false;
+        issued = false;
+        hold_started = now;
+    }
+
+    /* Suppress both ordinary buttons, including their final release events. */
+    rec_block_mod_bw = true;
+    if(!mod_down || !bw_down)
+    {
+        rec_start = false;
+        rec_stop = false;
+        rec_failed = false;
+        interrupted = true;
+        if(!mod_down && !bw_down) gesture = false;
+        return;
+    }
+
+    if(!issued && !interrupted && (uint32_t)(now - hold_started) >= REC_HOLD_MS)
+    {
+        issued = true;
+        rec_failed = false;
+        rec_start_acknowledged = false;
+        if(rec_active)
+            rec_stop = true;
+        else
+        {
+            record_file_name_update(true);
+            rec_request_started = now;
+            rec_start = true;
+        }
+    }
+}
+
+static void record_status_update(uint8_t status_byte, uint32_t now)
+{
+    bool active = (status_byte & (1u << 3)) != 0;
+    if(active && !rec_active)
+    {
+        rec_elapsed_seconds = 0;
+        rec_second_started = now;
+    }
+    rec_active = active;
+
+    if(rec_active)
+    {
+        uint32_t seconds = (uint32_t)(now - rec_second_started) / 1000;
+        rec_second_started += seconds * 1000;
+        /* Fixed HH:MM:SS field; saturate after 99:59:59. */
+        if(seconds >= 359999u - rec_elapsed_seconds)
+            rec_elapsed_seconds = 359999u;
+        else
+            rec_elapsed_seconds += seconds;
+        if(rec_start) rec_start_acknowledged = true;
+        rec_failed = false;
+    }
+    else if(rec_start && !rec_start_acknowledged &&
+            (uint32_t)(now - rec_request_started) >= REC_ACK_MS)
+        rec_failed = true;
+}
+
+static void record_indicator_draw(void)
+{
+    char text[16] = "";
+    if(rec_active)
+        snprintf(text, sizeof(text), "REC %02lu:%02lu:%02lu",
+                 (unsigned long)(rec_elapsed_seconds / 3600),
+                 (unsigned long)((rec_elapsed_seconds / 60) % 60),
+                 (unsigned long)(rec_elapsed_seconds % 60));
+    else if(rec_failed)
+        snprintf(text, sizeof(text), "REC FAIL");
+
+    /* Time y=70, date y=80, recording y=90; same 10-pixel pitch. */
+    print_changed(TEXT_RECORD, 20, 90, SCALE_1, ALIGN_LEFT, text, 0xF800, 0x0025);
+}
 
 struct packet
 {
@@ -261,7 +391,7 @@ void voltmeter_routine()
         uint8_t volt_frac_2 = (V_mv % 100) / 10;
         
         snprintf(voltage_string, sizeof(voltage_string), "Vbat:%d.%d%dV", volt_int, volt_frac_1, volt_frac_2);
-        print_changed(TEXT_VOLTAGE, 35, 98, SCALE_1, ALIGN_LEFT, voltage_string, 0x055f, 0x0025);
+        print_changed(TEXT_VOLTAGE, 33, 100, SCALE_1, ALIGN_LEFT, voltage_string, 0x055f, 0x0025);
 
         if(volt_float < 6.1f) battery_depleted = 1;
         if(volt_float > 6.2f) battery_depleted = 0;
@@ -362,6 +492,14 @@ spi_rx_struct fpga_spi_xfer(uint32_t freq_word, uint8_t modes_byte)
         {
             while((SPI_SR(LCD_SPI) & SPI_SR_BSY));
             spi_write(LCD_SPI, (freq_word >> (8*(3-i))) & 0xFF);
+        }
+
+        /* Extend the same CS transaction: 6 control bytes + 34 filename bytes.
+         * Keep spi_write (no reads), preserving the existing RX pipeline. */
+        for(uint8_t i = 0; i < FILE_NAME_BYTES; i++)
+        {
+            while((SPI_SR(LCD_SPI) & SPI_SR_BSY));
+            spi_write(LCD_SPI, (uint8_t)record_file_name[i]);
         }
 
         while((SPI_SR(LCD_SPI) & SPI_SR_BSY));
@@ -490,7 +628,7 @@ void modes_routine(uint16_t color, uint16_t bg_color)
     
     if(mode == OPERATION)                           // Nomal operation of MOD, BW, ATT buttons
     {
-        if(mod_btn() == BTN_RLS && !boot_flag)       
+        if(mod_btn() == BTN_RLS && !boot_flag && !rec_block_mod_bw)       
         {
             switch(modulation)
             {
@@ -504,7 +642,7 @@ void modes_routine(uint16_t color, uint16_t bg_color)
             BKP_DR3 = (uint16_t)modulation & 0x00FF;
         }
 
-        if(bw_btn() == BTN_RLS && !boot_flag)
+        if(bw_btn() == BTN_RLS && !boot_flag && !rec_block_mod_bw)
         {
             switch(bandwidth)
             {
@@ -554,17 +692,17 @@ void modes_routine(uint16_t color, uint16_t bg_color)
     }
     if(mode == VOLUME && att_btn() == BTN_RLS) mode = vol_prev_mode;
 
-    if(held_once(&mod_hold, mode == OPERATION && mod_btn() == BTN_HLD, now, 1000))
+    if(held_once(&mod_hold, mode == OPERATION && !rec_block_mod_bw && mod_btn() == BTN_HLD, now, 1000))
         mode = CORRECTION;
     if(mode == CORRECTION && mod_btn() == BTN_RLS) mode = OPERATION;
 
-    if(held_once(&bw_hold, mode == OPERATION && bw_btn() == BTN_HLD, now, 2000))
+    if(held_once(&bw_hold, mode == OPERATION && !rec_block_mod_bw && bw_btn() == BTN_HLD, now, 2000))
     {
         mode = TIME_SET;
         time_field = HOUR;
     }
 
-    if(mode == TIME_SET && bw_btn() == BTN_PRS)     // Exit TIME_SET - single press of BW
+    if(mode == TIME_SET && !rec_block_mod_bw && bw_btn() == BTN_PRS)     // Exit TIME_SET - single press of BW
     {
         mode = OPERATION;
 
@@ -969,8 +1107,14 @@ void main(void){
         uint32_t freq_word = (uint32_t)freq_word_float;
         
         spi_rx_struct spi_rx;
-        uint8_t modes_byte = ((0b11 & bandwidth) << 2) | (0b11 & modulation);
+        record_file_name_update(false);
+        record_buttons_poll(millis);
+        uint8_t modes_byte = ((0b11 & bandwidth) << 2) | (0b11 & modulation)
+                           | (rec_start ? (1u << 4) : 0)
+                           | (rec_stop  ? (1u << 5) : 0);
         spi_rx = fpga_spi_xfer(freq_word, modes_byte);
+        record_status_update(spi_rx.status_byte, millis);
+        record_indicator_draw();
         bool ovr = ((spi_rx.status_byte >> 0) & 0b00000001);
         bool sam_lock = ((spi_rx.status_byte >> 1) & 0b00000001);
         bool corr_err_dir = ((spi_rx.status_byte >> 2) & 0b00000001);
