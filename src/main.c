@@ -35,7 +35,7 @@ enum modes {OPERATION, CORRECTION, VOLUME, TIME_SET, LOCK};
 int32_t volume_cnt;
 uint8_t volume;
 bool battery_depleted;
-enum { LOOP_PERIOD_MS = 10, VOL_FADE_MS = 5000 };
+enum { LOOP_PERIOD_MS = 10, VOL_FADE_MS = 1000 };
 /* LCD transfers are asynchronous; shared SPI must wait for DMA as well. */
 extern volatile bool dma_busy;
 volatile uint32_t millis;
@@ -356,6 +356,8 @@ void voltmeter_setup(void)
     adc_calibrate(ADC1);
 }
 
+static void shutdown_power_off(void);
+
 void voltmeter_routine()
 {
     float R_upper = 4.3e3f;
@@ -393,8 +395,10 @@ void voltmeter_routine()
         snprintf(voltage_string, sizeof(voltage_string), "Vbat:%d.%d%dV", volt_int, volt_frac_1, volt_frac_2);
         print_changed(TEXT_VOLTAGE, 35, 98, SCALE_1, ALIGN_LEFT, voltage_string, 0x055f, 0x0025);
 
-        if(volt_float < 6.1f) battery_depleted = 1;
-        if(volt_float > 6.2f) battery_depleted = 0;
+        /* One sample is enough; shutdown is latched by the blocking handshake. */
+        if(volt_float <= 6.2f) shutdown_power_off();
+        if(volt_float < 6.3f) battery_depleted = true;
+        else if(volt_float >= 6.4f) battery_depleted = false;
     }
 }
 
@@ -525,7 +529,7 @@ static void shutdown_power_off(void)
     if(record_file_name[0] == '\0') record_file_name_update(true);
 
     lcd_fill_rect(0, 0, 320, 170, 0x0025);
-    lcd_print(161, 80, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
+    lcd_print(161, 70, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
 
     /* Freeze the radio settings while shutting down. No button handler may
      * cancel rec_stop or start another recording during this procedure. */
