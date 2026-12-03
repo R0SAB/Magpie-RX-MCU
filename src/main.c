@@ -516,7 +516,7 @@ spi_rx_struct fpga_spi_xfer(uint32_t freq_word, uint8_t modes_byte)
 
 /* Both power-off paths use this handshake. status_byte[3] must remain high
  * until the FPGA recorder has closed the file AND released the flash device.
- * There is deliberately no timeout that could cut power while it is busy. */
+ * Only an explicit power-button hold longer than five seconds overrides it. */
 static void shutdown_power_off(void)
 {
     rec_start = false;
@@ -535,6 +535,9 @@ static void shutdown_power_off(void)
     uint8_t modes_byte = ((bandwidth & 3u) << 2) | (modulation & 3u) | (1u << 5);
     uint32_t last_exchange = millis - LOOP_PERIOD_MS;
     uint8_t stop_frames = 0;
+    bool power_held = pwr_btn() == BTN_HLD || pwr_btn() == BTN_PRS;
+    /* Preserve the original press time for manual shutdown (already held 2 s). */
+    uint32_t power_pressed_at = pwr_btn() == BTN_HLD ? millis_mem : millis;
 
     /* Keep the established SPI RX pipeline unchanged. Its first results can
      * predate rec_stop: the MCU retains an unread status byte and the FPGA
@@ -547,6 +550,13 @@ static void shutdown_power_off(void)
         uint32_t now = millis;
         if((uint32_t)(now - last_exchange) < LOOP_PERIOD_MS) continue;
         last_exchange = now;
+
+        buttons_poll();
+        uint8_t power_state = pwr_btn();
+        bool power_down = power_state == BTN_PRS || power_state == BTN_HLD;
+        if(power_down && !power_held) power_pressed_at = now;
+        power_held = power_down;
+        if(power_held && (uint32_t)(now - power_pressed_at) > 5000) break;
 
         spi_rx_struct response = fpga_spi_xfer(freq_word, modes_byte);
         rec_active = (response.status_byte & (1u << 3)) != 0;
