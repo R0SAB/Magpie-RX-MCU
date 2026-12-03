@@ -529,7 +529,7 @@ static void shutdown_power_off(void)
     if(record_file_name[0] == '\0') record_file_name_update(true);
 
     lcd_fill_rect(0, 0, 320, 170, 0x0025);
-    lcd_print(161, 70, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
+    lcd_print(161, 80, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
 
     /* Freeze the radio settings while shutting down. No button handler may
      * cancel rec_stop or start another recording during this procedure. */
