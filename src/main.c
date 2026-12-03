@@ -391,7 +391,7 @@ void voltmeter_routine()
         uint8_t volt_frac_2 = (V_mv % 100) / 10;
         
         snprintf(voltage_string, sizeof(voltage_string), "Vbat:%d.%d%dV", volt_int, volt_frac_1, volt_frac_2);
-        print_changed(TEXT_VOLTAGE, 33, 100, SCALE_1, ALIGN_LEFT, voltage_string, 0x055f, 0x0025);
+        print_changed(TEXT_VOLTAGE, 35, 98, SCALE_1, ALIGN_LEFT, voltage_string, 0x055f, 0x0025);
 
         if(volt_float < 6.1f) battery_depleted = 1;
         if(volt_float > 6.2f) battery_depleted = 0;
@@ -512,6 +512,51 @@ spi_rx_struct fpga_spi_xfer(uint32_t freq_word, uint8_t modes_byte)
 
         return spi_return;
 
+}
+
+/* Both power-off paths use this handshake. status_byte[3] must remain high
+ * until the FPGA recorder has closed the file AND released the flash device.
+ * There is deliberately no timeout that could cut power while it is busy. */
+static void shutdown_power_off(void)
+{
+    rec_start = false;
+    rec_stop = true;
+    rec_failed = false;
+    if(record_file_name[0] == '\0') record_file_name_update(true);
+
+    lcd_fill_rect(0, 0, 320, 170, 0x0025);
+    lcd_print(161, 80, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
+
+    /* Freeze the radio settings while shutting down. No button handler may
+     * cancel rec_stop or start another recording during this procedure. */
+    uint32_t freq_word = (uint32_t)(
+        (double)((uint64_t)1 << 32) / adc_samp_freq * (double)freq
+        * (1.0 + correction_ppb * 1e-9));
+    uint8_t modes_byte = ((bandwidth & 3u) << 2) | (modulation & 3u) | (1u << 5);
+    uint32_t last_exchange = millis - LOOP_PERIOD_MS;
+    uint8_t stop_frames = 0;
+
+    /* Keep the established SPI RX pipeline unchanged. Its first results can
+     * predate rec_stop: the MCU retains an unread status byte and the FPGA
+     * loads its response on the previous CS release, before committing modes.
+     * Ignore the first three replies; the fourth is sampled after the first
+     * stop packet has been committed (also when there is no intervening LCD SPI).
+     */
+    for(;;)
+    {
+        uint32_t now = millis;
+        if((uint32_t)(now - last_exchange) < LOOP_PERIOD_MS) continue;
+        last_exchange = now;
+
+        spi_rx_struct response = fpga_spi_xfer(freq_word, modes_byte);
+        rec_active = (response.status_byte & (1u << 3)) != 0;
+        if(stop_frames < 4) stop_frames++;
+        if(stop_frames == 4 && !rec_active) break;
+    }
+
+    gpio_clear(PWR_HLD_PORT, PWR_HLD_PIN);
+    /* The button itself may still supply power until the user releases it. */
+    while(1) {}
 }
 
 void static_elements_draw(void)
@@ -926,10 +971,7 @@ void shutdown_timer()
                   print_buffer, 0x055f, 0x0025);
 
     if(secs_shutdown == 1 && pwr_btn() != BTN_HLD)
-    {
-        gpio_clear(PWR_HLD_PORT, PWR_HLD_PIN);
-        while(1){};
-    };
+        shutdown_power_off();
 
 }
 
@@ -976,9 +1018,16 @@ void main(void){
 
         if(pwr_btn() == BTN_HLD)
         {   
-            if((millis - millis_mem) > 3000)
+            if((uint32_t)(millis - millis_mem) >= 1000)
             {
                 gpio_set(PWR_HLD_PORT, PWR_HLD_PIN);
+                /* Power is latched: the button can now be released.
+                 * FPGA DONE is not wired to the MCU; allow two more seconds. */
+                uint32_t fpga_wait_started = millis;
+                lcd_print(161, 105, SCALE_1, ALIGN_CENTER,
+                          "Waiting for FPGA...", 0x055F, 0x0025);
+                while((uint32_t)(millis - fpga_wait_started) < 2000)
+                    buttons_poll();
                 break;
             }
         }
@@ -1058,10 +1107,7 @@ void main(void){
         {
             if((millis - millis_mem) > 2000)
             {
-                lcd_fill_rect(0,0,320,170,0x0025);  // Main background
-                lcd_print(161, 80, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
-                gpio_clear(PWR_HLD_PORT, PWR_HLD_PIN);
-                while(1){}
+                shutdown_power_off();
             }
         }
 
