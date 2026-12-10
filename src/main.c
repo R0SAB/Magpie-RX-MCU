@@ -107,6 +107,75 @@ static bool held_once(hold_timer *timer, bool held, uint32_t now, uint32_t delay
     return false;
 }
 
+/* Encoder recall: buttons never overwrite the remembered fine tuning. */
+static uint32_t encoder_saved_freq, encoder_origin;
+static bool encoder_saved_valid, encoder_tracking, encoder_confirmed;
+static bool frequency_recall_pending;
+static bool scale_flush_pending;
+
+static void frequency_encoder_tune(int16_t steps)
+{
+    if(steps == 0) return;
+    if(!encoder_tracking)
+    {
+        encoder_origin = freq;
+        encoder_tracking = true;
+        encoder_confirmed = false;
+    }
+    int32_t next = (int32_t)freq + (int32_t)steps * 10;
+    if(next < 500000) next = 500000;
+    if(next > 22000000) next = 22000000;
+    freq = (uint32_t)next;
+    int32_t displacement = (int32_t)freq - (int32_t)encoder_origin;
+    if(displacement > 10 || displacement < -10) encoder_confirmed = true;
+    if(encoder_confirmed)
+    {
+        encoder_saved_freq = freq;
+        encoder_saved_valid = true;
+        frequency_recall_pending = false;
+    }
+}
+
+static void frequency_buttons_used(void)
+{
+    encoder_tracking = false;
+    frequency_recall_pending = encoder_saved_valid;
+}
+
+static void frequency_lock_poll(uint32_t now)
+{
+    static bool raw_previous, down, short_allowed;
+    static uint32_t raw_changed;
+    static hold_timer hold;
+    bool raw = !gpio_get(LOCK_PORT, LOCK_PIN);
+    if(raw != raw_previous)
+    {
+        raw_previous = raw;
+        raw_changed = now;
+    }
+    /* LOCK uses a direct GPIO, so debounce both edges before detecting a tap. */
+    if(raw != down && (uint32_t)(now - raw_changed) >= 20)
+    {
+        down = raw;
+        if(down) short_allowed = mode == OPERATION && !boot_flag;
+        else if(short_allowed && !hold.fired && mode == OPERATION &&
+                encoder_saved_valid && frequency_recall_pending)
+        {
+            freq = encoder_saved_freq;
+            scale_flush_pending = true;
+            frequency_recall_pending = false;
+            encoder_tracking = false;
+        }
+    }
+    if(mode != OPERATION) short_allowed = false;
+    if(held_once(&hold, down, now, 1000))
+    {
+        short_allowed = false;
+        if(mode == OPERATION) mode = LOCK;
+        else if(mode == LOCK) mode = OPERATION;
+    }
+}
+
 typedef struct
 {
     uint8_t s_meter_byte;
@@ -739,7 +808,7 @@ void modes_routine(uint16_t color, uint16_t bg_color)
     }
 
     uint32_t now = millis;
-    static hold_timer att_hold, mod_hold, bw_hold, lock_hold;
+    static hold_timer att_hold, mod_hold, bw_hold;
     static uint8_t vol_prev_mode;
 
     if(held_once(&att_hold,
@@ -815,11 +884,7 @@ void modes_routine(uint16_t color, uint16_t bg_color)
 
     }
 
-    if(held_once(&lock_hold, !gpio_get(LOCK_PORT, LOCK_PIN), now, 1000))
-    {
-        if(mode == OPERATION) mode = LOCK;
-        else if(mode == LOCK) mode = OPERATION;
-    }
+    frequency_lock_poll(now);
 
     /* Render only changed visible states. The initial call paints all fields. */
     static bool drawn;
@@ -1127,7 +1192,8 @@ void main(void){
 
         shutdown_timer();
 
-        if(mode == OPERATION && pwr_btn() == BTN_IDL) freq = freq + encoder_delta * ENCODER_FREQ_STEP;
+        if(mode == OPERATION && pwr_btn() == BTN_IDL)
+            frequency_encoder_tune(encoder_delta);
         else
         if(mode == CORRECTION)
         {
@@ -1148,12 +1214,17 @@ void main(void){
         if(freq < 500000) freq = 500000;
         if(freq > 22000000) freq = 22000000;
 
+        if(mode != OPERATION || pwr_btn() != BTN_IDL) encoder_tracking = false;
         flush_scale = freq_buttons_polling();
+        if(flush_scale) frequency_buttons_used();
+        /* Recall happens later in the loop; retain its flush until drawing. */
+        flush_scale = flush_scale || scale_flush_pending;
         /* lcd_draw_scale rounds frequency to 125 Hz per pixel. */
         uint32_t scale_position = (freq + 125/2) / 125;
         if(!scale_drawn || scale_position != scale_position_prev || flush_scale)
         {
             lcd_draw_scale(0, 5, 320, 9, freq, flush_scale);
+            scale_flush_pending = false;
             scale_position_prev = scale_position;
             scale_drawn = true;
         }
