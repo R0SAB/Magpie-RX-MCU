@@ -1132,6 +1132,11 @@ void main(void){
 
     freq = (uint32_t)(BKP_DR2 << 16) | (uint32_t)(BKP_DR1);
     if(freq < 100000 || freq > 28000000) freq = 10000000;
+    /* Seed recall with the restored operating frequency, before any tuning. */
+    if(freq < 500000) freq = 500000;
+    if(freq > 22000000) freq = 22000000;
+    encoder_saved_freq = freq;
+    encoder_saved_valid = true;
 
     modulation = BKP_DR3;
     bandwidth = BKP_DR4;
