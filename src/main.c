@@ -226,8 +226,8 @@ static void record_file_name_update(bool force)
     static uint32_t previous_rtc;
     uint32_t current_rtc = rtc_get_counter_val();
 
-    /* Keep the requested name stable until the start command is released. */
-    if(rec_start) return;
+    /* Keep the requested name stable from start command to end of recording. */
+    if(rec_start || rec_active) return;
     if(!force && valid && current_rtc == previous_rtc) return;
 
     time_t current_time = (time_t)current_rtc;
