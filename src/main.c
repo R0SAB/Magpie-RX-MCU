@@ -220,15 +220,9 @@ static bool rec_failed, rec_start_acknowledged;
 static uint32_t rec_request_started;
 static uint32_t rec_elapsed_seconds, rec_second_started;
 
-static void record_file_name_update(bool force)
+static void record_file_name_update(void)
 {
-    static bool valid;
-    static uint32_t previous_rtc;
     uint32_t current_rtc = rtc_get_counter_val();
-
-    /* Keep the requested name stable from start command to end of recording. */
-    if(rec_start || rec_active) return;
-    if(!force && valid && current_rtc == previous_rtc) return;
 
     time_t current_time = (time_t)current_rtc;
     struct tm file_time;
@@ -246,8 +240,6 @@ static void record_file_name_update(bool force)
              (unsigned)file_time.tm_hour % 100,
              (unsigned)file_time.tm_min % 100,
              (unsigned)file_time.tm_sec % 100);
-    previous_rtc = current_rtc;
-    valid = true;
 }
 
 static void record_buttons_poll(uint32_t now)
@@ -292,7 +284,7 @@ static void record_buttons_poll(uint32_t now)
             rec_stop = true;
         else
         {
-            record_file_name_update(true);
+            record_file_name_update();
             rec_request_started = now;
             rec_start = true;
         }
@@ -595,7 +587,6 @@ static void shutdown_power_off(void)
     rec_start = false;
     rec_stop = true;
     rec_failed = false;
-    if(record_file_name[0] == '\0') record_file_name_update(true);
 
     lcd_fill_rect(0, 0, 320, 170, 0x0025);
     lcd_print(161, 80, SCALE_2, ALIGN_CENTER, "Power Down", 0x055F, 0x0025);
@@ -1243,7 +1234,6 @@ void main(void){
         uint32_t freq_word = (uint32_t)freq_word_float;
         
         spi_rx_struct spi_rx;
-        record_file_name_update(false);
         record_buttons_poll(millis);
         uint8_t modes_byte = ((0b11 & bandwidth) << 2) | (0b11 & modulation)
                            | (rec_start ? (1u << 4) : 0)
